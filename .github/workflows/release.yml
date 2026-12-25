@@ -1,10 +1,12 @@
 # A tag v<version> builds `ferret` for each platform as one file (Bun's --compile: no Node needed), tests each on its
 # own kind of machine where GitHub has one, and publishes them on the release with SHA256SUMS and GitHub's build
-# attestations (`gh attestation verify <file> --repo ferret-project/ferret-cli`).
+# attestations (`gh attestation verify <file> --repo ferret-project/ferret-cli`). Run by hand (Actions → Release → Run
+# workflow) it's a trial: everything is built, tested and gathered, and nothing is attested or published.
 name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,8 +24,8 @@ jobs:
           - { target: bun-windows-x64, name: ferret-windows-x64, runner: windows-latest, test: true, exe: true }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: oven-sh/setup-bun@v2
@@ -31,6 +33,7 @@ jobs:
           bun-version: 1.4.5
       - run: npm ci
       - name: Version matches the tag
+        if: github.ref_type == 'tag'
         shell: bash
         run: test "v$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME}"
       - run: npm test
@@ -52,7 +55,7 @@ jobs:
           else
             mv "${{ matrix.name }}" ferret && chmod +x ferret && tar czf "${{ matrix.name }}.tar.gz" ferret
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: out/${{ matrix.name }}.*
@@ -65,17 +68,19 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
+        if: github.event_name == 'push'
         with:
           subject-path: dist/ferret-*
       - name: Publish the release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
