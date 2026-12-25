@@ -9,7 +9,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { fingerprint, parsePublicKey, sign } from "../src/sshsig.ts";
-import { snapshotsIn, verifyBackup, verifyExport, verifyPdf } from "../src/verify.ts";
+import { ageInWords, checkAge, parseAge, snapshotsIn, verifyBackup, verifyExport, verifyPdf } from "../src/verify.ts";
 
 const fixtures = path.join(import.meta.dirname, "fixtures");
 const EXPORT = path.join(fixtures, "export.zip");
@@ -39,10 +39,12 @@ describe("a thing's export", () => {
     assert.deepEqual(r.problems, []);
   });
 
-  it("with no trusted key: good, but says the key wasn't compared", async () => {
+  it("with no trusted key: untrusted, saying there's none to compare with and whose it carries", async () => {
     const r = await verifyExport(EXPORT, []);
-    assert.equal(r.verdict, "good");
+    assert.equal(r.verdict, "untrusted");
+    assert.deepEqual(r.problems, []);
     assert.match(r.warnings.join(" "), /No trusted fingerprint/);
+    assert.ok(r.warnings.join(" ").includes(exportKey));
   });
 
   it("signed by a key you don't trust: untrusted", async () => {
@@ -151,6 +153,31 @@ describe("a backup", () => {
     rmSync(path.join(dir, "files", manifest.files[0].key));
     assert.deepEqual((await verifyBackup(dir, snap!, [])).problems, [`files/${manifest.files[0].key} is missing`]);
     assert.equal((await verifyBackup(BACKUP, snap!, [{ fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }])).verdict, "untrusted");
+  });
+});
+
+describe("a backup's age", () => {
+  const H = 60 * 60 * 1000;
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  const check = (createdAt: string | undefined, verdict: "good" | "bad" = "good") => {
+    const r = { what: "", verdict: verdict as string, fingerprint: null, trustedAs: null, createdAt, checked: [], problems: [] as string[], warnings: [] };
+    checkAge(r as Parameters<typeof checkAge>[0], 48 * H, now);
+    return r;
+  };
+
+  it("is read as hours, days or weeks", () => {
+    assert.deepEqual(["36h", "2d", "1w", "2", "0d", "1.5d", "2m", ""].map(parseAge), [36 * H, 48 * H, 168 * H, null, null, null, null, null]);
+    assert.deepEqual([H / 60, 3 * H, 47 * H, 48 * H, 300 * H].map(ageInWords), ["1 minute", "3 hours", "47 hours", "2 days", "12 days"]);
+  });
+
+  it("recent is good; too old, dated in the future or undated is stale; bad stays bad", () => {
+    assert.equal(check("2026-12-22T12:00:00Z").verdict, "good");
+    assert.equal(check("2026-12-24T12:30:00Z").verdict, "good"); // clocks a little apart
+    assert.equal(check("2026-12-22T11:59:00Z").verdict, "stale");
+    assert.match(check("2027-01-24T12:00:00Z").problems[0]!, /in the future/);
+    assert.equal(check("2027-01-24T12:00:00Z").verdict, "stale");
+    assert.equal(check(undefined).verdict, "stale");
+    assert.equal(check("2026-12-01T12:00:00Z", "bad").verdict, "bad");
   });
 });
 

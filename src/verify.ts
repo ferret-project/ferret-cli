@@ -13,7 +13,8 @@ export const BACKUP_NAMESPACE = "ferret-backup";
 /** Files that come with an export's signature rather than under it. */
 const SIGNATURE_FILES = new Set(["SHA256SUMS", "SHA256SUMS.sig", "allowed_signers", "ferret-signing-key.pub", "VERIFY.txt"]);
 
-export type Verdict = "good" | "untrusted" | "unsigned" | "bad";
+/** stale: nothing wrong with it, but the backup is older than asked for (`--max-age`). */
+export type Verdict = "good" | "untrusted" | "unsigned" | "bad" | "stale";
 export interface Report {
   what: string;
   verdict: Verdict;
@@ -21,16 +22,18 @@ export interface Report {
   fingerprint: string | null;
   /** The trusted key's name, when it's one you trust. */
   trustedAs: string | null;
+  /** A backup's own date, from its signed manifest. */
+  createdAt?: string;
   checked: string[];
   problems: string[];
   warnings: string[];
 }
 
-/** Good / untrusted from the signer's key and the fingerprints you trust (none given: not compared, with a warning). */
+/** Good / untrusted from the signer's key and the fingerprints you trust. None given is untrusted too: nothing says whose key it is. */
 function trustOf(fp: string, trusted: Trusted[], warnings: string[]) {
   if (!trusted.length) {
-    warnings.push("No trusted fingerprint to compare with — the files match the key that came with them, but that key could be anyone's. Add yours with `ferret trust add`.");
-    return { verdict: "good" as const, trustedAs: null };
+    warnings.push(`No trusted fingerprint to compare with — the files match the key that came with them (${fp}), but that key could be anyone's. Compare it with the one in Ferret's Settings, then add it with \`ferret trust add\`.`);
+    return { verdict: "untrusted" as const, trustedAs: null };
   }
   const hit = trusted.find((t) => normalizeFingerprint(t.fingerprint) === fp);
   return hit ? { verdict: "good" as const, trustedAs: hit.name ?? fp } : { verdict: "untrusted" as const, trustedAs: null };
@@ -138,6 +141,7 @@ export async function verifyBackup(dir: string, snapshot: string, trusted: Trust
     report.problems.push("Its manifest can't be read");
     return report;
   }
+  report.createdAt = manifest.createdAt;
   const n = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
   report.what = `${snapshot} (${manifest.counts ? `${n(manifest.counts.items, "thing", "things")}, ` : ""}${n(manifest.files.length, "file", "files")})`;
   const sigFile = at(`snapshots/${snapshot}.json.sig`);
@@ -177,6 +181,38 @@ export async function verifyBackup(dir: string, snapshot: string, trusted: Trust
   if (report.problems.length) return report;
   Object.assign(report, trustOf(report.fingerprint!, trusted, report.warnings));
   return report;
+}
+
+const HOUR = 60 * 60 * 1000;
+const UNITS: Record<string, number> = { h: HOUR, d: 24 * HOUR, w: 7 * 24 * HOUR };
+
+/** "36h", "2d" or "1w" in milliseconds; null when it's none of those. */
+export function parseAge(text: string) {
+  const m = text.trim().match(/^(\d+)([hdw])$/);
+  const ms = m ? Number(m[1]) * UNITS[m[2]!]! : 0;
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
+/** An age in words: "3 hours", "12 days". */
+export function ageInWords(ms: number) {
+  const [count, unit] = ms < HOUR ? [Math.floor(ms / 60_000), "minute"] : ms < 48 * HOUR ? [Math.floor(ms / HOUR), "hour"] : [Math.floor(ms / (24 * HOUR)), "day"];
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * Whether a backup is recent enough, by the date in its signed manifest (not the file's, which a copy changes). One
+ * dated in the future fails too: it would look recent for good. A worse verdict stays; the age is added to its problems.
+ */
+export function checkAge(report: Report, maxAge: number, now = Date.now()) {
+  const made = Date.parse(report.createdAt ?? "");
+  const age = now - made;
+  let problem: string | null = null;
+  if (Number.isNaN(made)) problem = "Its manifest has no date, so its age can't be checked";
+  else if (age < -HOUR) problem = `It's dated in the future (${report.createdAt}) — check the clocks of Ferret's server and this machine`;
+  else if (age > maxAge) problem = `It was made ${ageInWords(age)} ago (${report.createdAt}), and the limit is ${ageInWords(maxAge)}`;
+  if (!problem) return;
+  report.problems.push(problem);
+  if (report.verdict === "good") report.verdict = "stale";
 }
 
 // ── A thing's signed PDF (drawn by the server; Ferret's lib/item-pdf.ts) ───────────────────────────────────────────

@@ -10,7 +10,7 @@
  *   ferret export <id or words> [--pdf] [--out DIR] [--parts a,b] a thing's signed ZIP (or PDF), by id or search
  *
  * Exit codes: 0 good · 1 something's wrong (changed, missing, bad signature) · 2 usage · 3 signed by a key you don't
- * trust · 4 not signed.
+ * trust (or you haven't said which to trust) · 4 not signed · 5 the backup is older than --max-age.
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -19,17 +19,19 @@ import { unzipSync } from "fflate";
 import { type Config, type TrustKind, configPath, loadConfig, saveConfig, server } from "./config.ts";
 import { PARTS, downloadExport, householdKey, search } from "./api.ts";
 import { fingerprint, normalizeFingerprint, parsePublicKey } from "./sshsig.ts";
-import { type Report, isPdf, snapshotsIn, splitSignedPdf, verifyBackup, verifyExport, verifyPdf } from "./verify.ts";
+import { type Report, ageInWords, checkAge, isPdf, parseAge, snapshotsIn, splitSignedPdf, verifyBackup, verifyExport, verifyPdf } from "./verify.ts";
 import { verify as verifySig } from "./sshsig.ts";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const HELP = `ferret ${VERSION} — check what a Ferret signed, and export from one
 
 Usage:
-  ferret verify <path> [--fingerprint FP]... [--all] [--snapshot NAME] [--json]
+  ferret verify <path> [--fingerprint FP]... [--all] [--snapshot NAME] [--max-age AGE] [--quiet] [--json]
       <path> is a thing's export (.zip, or the folder it unzips to), its signed PDF, or a backup folder.
       Backups: the newest snapshot, --snapshot NAME, or --all.
+      --max-age: fail when the backup is older than this, e.g. 36h, 2d or 1w (with --all: the newest one).
       --fingerprint: a key to accept for this check, besides the trusted ones in your config.
+      --quiet: print only what isn't good (for cron).
   ferret fingerprint <file.pub | allowed_signers | export.zip | signed .pdf | backup folder>
   ferret trust add exports|backups <fingerprint> [--name NAME]
   ferret trust remove <fingerprint>
@@ -42,7 +44,8 @@ Usage:
       the signed ZIP, or with --pdf the signed PDF
 
 Settings: ${configPath()} (FERRET_URL, FERRET_API_KEY and FERRET_CONFIG override it).
-Exit codes: 0 good, 1 changed or broken, 2 usage, 3 signed by a key you don't trust, 4 not signed.`;
+Exit codes: 0 good, 1 changed or broken, 2 usage, 3 signed by a key you don't trust (or none
+set to compare with), 4 not signed, 5 older than --max-age.`;
 
 class Usage extends Error {}
 
@@ -51,29 +54,35 @@ function print(r: Report, json: boolean) {
     process.stdout.write(`${JSON.stringify(r)}\n`);
     return;
   }
-  const mark = { good: "✔", untrusted: "!", unsigned: "?", bad: "✘" }[r.verdict];
+  const mark = { good: "✔", untrusted: "!", unsigned: "?", bad: "✘", stale: "✘" }[r.verdict];
   const words = {
     good: r.trustedAs ? `good — signed by ${r.trustedAs}` : "good",
-    untrusted: `signed by a key you don't trust (${r.fingerprint})`,
+    untrusted: r.warnings.some((w) => w.startsWith("No trusted fingerprint")) ? "unchanged, but signed by a key you haven't said you trust" : `signed by a key you don't trust (${r.fingerprint})`,
     unsigned: "not signed",
     bad: "changed or broken",
+    stale: "too old",
   }[r.verdict];
   process.stdout.write(`${mark} ${r.what}: ${words}\n`);
   if (r.fingerprint && r.verdict === "good") process.stdout.write(`  key ${r.fingerprint}\n`);
+  const age = Date.now() - Date.parse(r.createdAt ?? "");
+  if (r.verdict === "good" && age >= 0) process.stdout.write(`  made ${ageInWords(age)} ago\n`);
   for (const p of r.problems) process.stdout.write(`  ✘ ${p}\n`);
   for (const w of r.warnings) process.stdout.write(`  ! ${w}\n`);
 }
 const exitFor = (reports: Report[]) =>
-  reports.some((r) => r.verdict === "bad") ? 1 : reports.some((r) => r.verdict === "untrusted") ? 3 : reports.some((r) => r.verdict === "unsigned") ? 4 : 0;
+  reports.some((r) => r.verdict === "bad") ? 1 : reports.some((r) => r.verdict === "untrusted") ? 3 : reports.some((r) => r.verdict === "unsigned") ? 4 : reports.some((r) => r.verdict === "stale") ? 5 : 0;
 
 const isBackupFolder = (p: string) => statSync(p).isDirectory() && existsSync(path.join(p, "snapshots"));
 
 async function verifyCommand(args: string[], config: Config) {
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { fingerprint: { type: "string", multiple: true }, all: { type: "boolean" }, snapshot: { type: "string" }, json: { type: "boolean" } } });
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { fingerprint: { type: "string", multiple: true }, all: { type: "boolean" }, snapshot: { type: "string" }, "max-age": { type: "string" }, quiet: { type: "boolean" }, json: { type: "boolean" } } });
   const target = positionals[0];
   if (!target) throw new Usage("verify: which file or folder?");
   if (!existsSync(target)) throw new Error(`${target} doesn't exist`);
   const extra = (values.fingerprint ?? []).map((fp) => ({ fingerprint: normalizeFingerprint(fp), name: "the fingerprint you gave" }));
+  const maxAge = values["max-age"] === undefined ? null : parseAge(values["max-age"]);
+  if (values["max-age"] !== undefined && maxAge === null) throw new Usage(`--max-age ${values["max-age"]}: give hours, days or weeks, like 36h, 2d or 1w`);
+  if (maxAge !== null && !isBackupFolder(target)) throw new Usage("--max-age is for backup folders");
   const reports: Report[] = [];
   if (isBackupFolder(target)) {
     const trusted = [...(config.trust?.backups ?? []), ...extra];
@@ -84,12 +93,14 @@ async function verifyCommand(args: string[], config: Config) {
       if (!all.includes(s)) throw new Error(`No snapshot ${s} (there are: ${all.slice(0, 5).join(", ")}…)`);
       reports.push(await verifyBackup(target, s, trusted));
     }
+    // The newest of those checked: older ones are meant to be old.
+    if (maxAge !== null) checkAge(reports[0]!, maxAge);
   } else if (isPdf(target)) {
     reports.push(await verifyPdf(target, [...(config.trust?.exports ?? []), ...extra]));
   } else {
     reports.push(await verifyExport(target, [...(config.trust?.exports ?? []), ...extra]));
   }
-  for (const r of reports) print(r, Boolean(values.json));
+  for (const r of reports) if (!values.quiet || r.verdict !== "good") print(r, Boolean(values.json));
   return exitFor(reports);
 }
 

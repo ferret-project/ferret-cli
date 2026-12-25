@@ -68,6 +68,7 @@ ferret verify "Cordless drill.pdf"          # a signed PDF
 ferret verify "Cordless drill.zip"          # an export (or the folder it unzips to)
 ferret verify /mnt/nas/ferret-backups       # the newest backup in a backup folder
 ferret verify /mnt/nas/ferret-backups --all # every backup there
+ferret verify /mnt/nas/ferret-backups --max-age 2d   # and fail if the newest is over two days old (36h, 2d, 1w)
 ferret verify export.zip --fingerprint SHA256:…   # accept this key for one check
 ferret verify export.zip --json             # for scripts
 ```
@@ -79,11 +80,25 @@ ferret verify export.zip --json             # for scripts
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | good: signed, nothing changed, by a key you trust (or no trusted key set yet — it says so) |
+| 0 | good: signed, nothing changed, by a key you trust |
 | 1 | something changed, is missing or was added, or the signature doesn't hold |
 | 2 | usage |
-| 3 | signed by a key you don't trust |
+| 3 | nothing changed, but signed by a key you don't trust — or you haven't said which to trust yet |
 | 4 | not signed |
+| 5 | good, but the backup is older than `--max-age` |
+
+### Every day, on the NAS
+
+A backup that stopped weeks ago still checks out, so give `--max-age` when nobody's watching. With `--quiet` it prints
+only what isn't good, so cron has something to send only when something's wrong:
+
+```cron
+0 7 * * * /usr/local/bin/ferret verify /mnt/nas/ferret-backups --max-age 2d --quiet
+```
+
+The age is the date in the backup's signed manifest, not the file's. Run `ferret trust add backups …` as the user cron
+runs it as, or give the key with `--fingerprint`. The guide,
+[How to check your backups are good](https://digitalempire.us/guides/verify-backups), has more.
 
 Checking a backup needs no `FILES_KEY`: it checks the encrypted files as they are, not what's inside them.
 

@@ -30,7 +30,8 @@ describe("ferret", () => {
   it("verify: trusted fingerprints in the config decide good (0) or untrusted (3)", async () => {
     const env = freshConfig();
     const unknown = await ferret(["verify", path.join(fixtures, "export.zip")], env);
-    assert.equal(unknown.code, 0);
+    assert.equal(unknown.code, 3);
+    assert.match(unknown.out, /unchanged, but signed by a key you haven't said you trust/);
     assert.match(unknown.out, /No trusted fingerprint/);
 
     assert.equal((await ferret(["trust", "add", "exports", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "--name", "Someone else"], env)).code, 0);
@@ -55,7 +56,7 @@ describe("ferret", () => {
     assert.equal(r.code, 0);
     assert.equal(JSON.parse(r.out).verdict, "good");
     // A backup key doesn't vouch for exports, nor the other way round.
-    assert.equal((await ferret(["verify", path.join(fixtures, "export.zip")], env)).code, 0); // no export keys: not compared
+    assert.equal((await ferret(["verify", path.join(fixtures, "export.zip")], env)).code, 3); // no export keys to compare with
     await ferret(["trust", "add", "exports", fp], env);
     assert.equal((await ferret(["verify", path.join(fixtures, "export.zip")], env)).code, 3);
   });
@@ -111,6 +112,28 @@ describe("ferret", () => {
     assert.match(r.out, /Saved .*Cordless drill\.zip/);
     assert.match(r.out, /good/);
     assert.ok(statSync(path.join(out, "Cordless drill.zip")).size > 0);
+  });
+
+  it("verify --max-age: an old backup exits 5, by its manifest's date; --quiet says only what isn't good", async () => {
+    const dir = path.join(fixtures, "backup"); // made 2026-11-24
+    const env = freshConfig();
+    const fp = (await ferret(["fingerprint", dir], env)).out.trim();
+    await ferret(["trust", "add", "backups", fp], env);
+    const old = await ferret(["verify", dir, "--max-age", "1h", "--quiet"], env);
+    assert.equal(old.code, 5);
+    assert.match(old.out, /too old\n.*It was made \d+ (hours|days) ago \(2026-11-24T.*\), and the limit is 1 hour/);
+    assert.equal(JSON.parse((await ferret(["verify", dir, "--max-age", "1h", "--json"], env)).out).verdict, "stale");
+    assert.deepEqual(await ferret(["verify", dir, "--max-age", "5000w", "--quiet"], env), { code: 0, out: "", err: "" });
+    assert.match((await ferret(["verify", dir], env)).out, /made \d+ \w+ ago/);
+    // A key you don't trust matters more than the age.
+    assert.equal((await ferret(["verify", dir, "--max-age", "1h"], freshConfig())).code, 3);
+    for (const bad of ["2", "soon", "0d", "-1d"]) assert.equal((await ferret(["verify", dir, `--max-age=${bad}`], env)).code, 2);
+    assert.equal((await ferret(["verify", path.join(fixtures, "export.zip"), "--max-age", "2d"], env)).code, 2);
+  });
+
+  it("--version is package.json's", async () => {
+    const { version } = JSON.parse(readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string };
+    assert.equal((await ferret(["--version"])).out.trim(), version);
   });
 
   it("usage mistakes exit 2", async () => {
